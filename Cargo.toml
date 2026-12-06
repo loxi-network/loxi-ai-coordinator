@@ -1,0 +1,16 @@
+[package]
+name = "loxi-ai-contracts"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "AI domain V1 contracts over Loxi Core, without orchestration or execution"
+
+[dependencies]
+loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "9313bd761f96da1b609326ef77dedbc1bc24bbb5" }
+sha2 = { version = "=0.10.9", default-features = false }
+
+[[example]]
+name = "wasm_fixture"
+path = "examples/wasm_fixture.rs"
+crate-type = ["cdylib"]
