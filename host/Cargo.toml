@@ -1,0 +1,16 @@
+[package]
+name = "loxi-ai-native-host"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Native durable Coordinator host composition with mandatory trusted authorities"
+
+[dependencies]
+loxi-ai-coordinator = { path = "../coordinator" }
+loxi-ai-contracts = { path = ".." }
+loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "9313bd761f96da1b609326ef77dedbc1bc24bbb5" }
+libc = "=0.2.191"
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["raw_value"] }
+sha2 = { version = "=0.10.9", default-features = false }
