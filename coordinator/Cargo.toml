@@ -1,0 +1,18 @@
+[package]
+name = "loxi-ai-coordinator"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.88"
+license = "MIT"
+description = "Deterministic AI mission coordinator over Loxi Core and AI contracts"
+
+[dependencies]
+loxi-ai-contracts = { path = ".." }
+loxi-core = { git = "https://github.com/loxi-network/loxi-core.git", rev = "9313bd761f96da1b609326ef77dedbc1bc24bbb5" }
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["raw_value"] }
+
+[[example]]
+name = "coordinator_wasm_fixture"
+path = "examples/wasm_fixture.rs"
+crate-type = ["cdylib"]
