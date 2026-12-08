@@ -11,3 +11,7 @@ a native single-writer, durable filesystem CAS and in-process Engine host
 composition. An independent authenticated anchor and privileged authorities
 are mandatory; neither production authorities nor provider/runtime/network
 adapters are implemented here. See [Host V1](docs/HOST-V1.md).
+
+LOXI-40 B1 adds an optional privileged Principal provider adapter and bounded
+request/response seam to the native host. No actual HTTP transport or local
+runtime is included. See [Principal Provider V1](docs/PRINCIPAL-PROVIDER-V1.md).

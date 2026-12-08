@@ -1,4 +1,6 @@
 //! Synthetic authority and effects. Real filesystem/process tests only.
+#[path = "principal_tests.rs"]
+mod principal_tests;
 use super::*;
 use anchor::scope_keys;
 use coordinator::{
