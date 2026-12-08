@@ -1,7 +1,8 @@
-//! Native single-writer host composition. No provider, worker, network,
-//! server, IPC, UI, production authority or automatic restore of execution.
+//! Native single-writer host composition. Optional Principal provider seam;
+//! no live transport, worker, server, IPC, UI or production authority.
 #![cfg(unix)]
 mod anchor;
+pub mod principal;
 mod storage;
 
 pub use anchor::{Anchor, Anchored, Commitment, Fence, Hash, Head, MissionKey, OpenMode};
@@ -84,6 +85,7 @@ struct Record {
     original_at_issue: Option<Binding>,
     principal_at_issue: Option<Frozen>,
     start_fence: Option<Clock>,
+    observation: Option<coordinator::Observation>,
 }
 #[derive(Deserialize)]
 struct Frozen {
@@ -93,6 +95,9 @@ struct Frozen {
 #[derive(Deserialize)]
 struct TaskRecord {
     binding: TaskBinding,
+    state: coordinator::TaskState,
+    original: Option<Binding>,
+    terminal: Option<coordinator::TaskProgress>,
 }
 
 fn header(bytes: &[u8], scope: &Scope, revision: u64) -> Result<Header> {
@@ -155,6 +160,136 @@ fn task_id(effect: &Effect) -> Option<&str> {
 }
 
 impl Header {
+    /// Recover exact original output commitments from the authenticated
+    /// Issued snapshot. Only the current frozen task projection and its
+    /// matching historical observations may select a report.
+    fn principal_outputs(
+        &self,
+        p: &coordinator::PrincipalView<'_>,
+        sequence: u32,
+    ) -> Result<principal::OriginalOutputs> {
+        use coordinator::{ai, Observation, TaskProgress, TaskState};
+        let mut originals = principal::OriginalOutputs::new();
+        if self.tasks.len() != p.tasks.len() {
+            return Err(Error::Correlation);
+        }
+        for (task, frozen) in self.tasks.iter().zip(&p.tasks) {
+            if task.binding.args.task_id != frozen.task_id
+                || task.binding.args.target != frozen.target
+                || task.state != frozen.state
+            {
+                return Err(Error::Correlation);
+            }
+            let mut expected = Vec::new();
+            if matches!(task.state, TaskState::Completed | TaskState::Partial) {
+                let binding = &task.binding;
+                let report = match (&task.terminal, &task.original) {
+                    (
+                        Some(TaskProgress::LocalStopped {
+                            invocation,
+                            evidence,
+                            report,
+                        }),
+                        Some(Binding::Local {
+                            invocation: original,
+                        }),
+                    ) if invocation == original && binding.args.target.local() => {
+                        coordinator::parse_digest(invocation)?;
+                        coordinator::parse_digest(evidence)?;
+                        &report.0
+                    }
+                    (
+                        Some(TaskProgress::NetworkAck {
+                            hold,
+                            ack,
+                            receipt,
+                            report: Some(report),
+                        }),
+                        Some(Binding::Network { hold: original }),
+                    ) if hold == original && !binding.args.target.local() => {
+                        let proof = coordinator::core::ReleaseProof::Ack(ack.0.clone());
+                        proof.matches_hold(&hold.0)?;
+                        receipt.0.matches_proof(&proof)?;
+                        report.0.bind_success_ack(
+                            &ack.0,
+                            &binding.request.0,
+                            &binding.descriptor.0,
+                            &binding.parameters.0,
+                        )?;
+                        &report.0
+                    }
+                    _ => return Err(Error::Correlation),
+                };
+                report.bind(
+                    &binding.request.0,
+                    &binding.descriptor.0,
+                    &binding.parameters.0,
+                )?;
+                if !matches!(
+                    (task.state, report.status),
+                    (TaskState::Completed, ai::ResultStatus::Completed)
+                        | (TaskState::Partial, ai::ResultStatus::Partial)
+                ) {
+                    return Err(Error::Correlation);
+                }
+                for output in &report.outputs.0 {
+                    let reference = &output.payload;
+                    let id = coordinator::hex(&reference.id.0);
+                    expected.push(OutputView {
+                        id: id.clone(),
+                        media_type: ai::PayloadFormat::from_schema(&reference.schema)?
+                            .media_type()
+                            .into(),
+                        bytes: reference.bytes,
+                    });
+                    if originals
+                        .insert((frozen.task_id.clone(), id), output.clone())
+                        .is_some()
+                    {
+                        return Err(Error::Correlation);
+                    }
+                }
+            }
+            if expected != frozen.outputs {
+                return Err(Error::Correlation);
+            }
+        }
+        // Reconstruct the exact history projection from committed records.
+        // No global ID lookup; historical terminal observations must bind
+        // to the same immutable terminal task and its full output set.
+        let mut tools = p.tools.iter();
+        let mut turn = 0;
+        for record in self.effects.iter().take_while(|r| r.sequence < sequence) {
+            if let Effect::Principal { turn: t } = &record.effect {
+                turn = *t;
+            }
+            if let (Effect::Action { call }, Some(observation)) =
+                (&record.effect, &record.observation)
+            {
+                let projected = tools.next().ok_or(Error::Correlation)?;
+                if projected.effect_id != record.sequence
+                    || projected.turn != turn
+                    || &projected.call != call
+                    || &projected.observation != observation
+                {
+                    return Err(Error::Correlation);
+                }
+                if let Observation::Task { task } = observation {
+                    if task_id(&record.effect) != Some(task.task_id.as_str()) {
+                        return Err(Error::Correlation);
+                    }
+                    if !task.outputs.is_empty() && !p.tasks.iter().any(|f| f == task) {
+                        return Err(Error::Correlation);
+                    }
+                }
+            }
+        }
+        if tools.next().is_some() {
+            return Err(Error::Correlation);
+        }
+        Ok(originals)
+    }
+
     fn bind_effect(&self, view: &EffectView<'_>, issue: bool) -> Result<Clock> {
         if self.phase == Phase::RecoveryOnly
             || view.spec != &self.spec
@@ -290,6 +425,7 @@ struct NativeHost<A, P> {
     mode: OpenMode,
     initial_spec: Option<MissionSpec>,
     clock: ClockFence,
+    principal_provider: Option<principal::Adapter>,
 }
 impl<A: Anchor, P: Authority> NativeHost<A, P> {
     fn current(&mut self) -> Result<Option<Header>> {
@@ -401,7 +537,19 @@ impl<A: Anchor, P: Authority> Host for NativeHost<A, P> {
             self.policy.with_effect(view, |executor, edge| {
                 called = true;
                 self.clock.edge(issued, view, edge)?;
-                let result = operation(executor);
+                let result = match (&mut self.principal_provider, view.effect) {
+                    (Some(provider), Effect::Principal { .. }) => {
+                        // h was read at this exact revision and the Store
+                        // revalidated the same commitment inside its held
+                        // current anchor before entering this callback.
+                        let originals = h.principal_outputs(
+                            view.principal.as_ref().ok_or(Error::Correlation)?,
+                            view.key.sequence,
+                        )?;
+                        operation(&mut provider.bound(&view.key, &originals))
+                    }
+                    _ => operation(executor),
+                };
                 callback_ok = result.is_ok();
                 result
             })?;
@@ -461,9 +609,25 @@ impl<A: Anchor, P: Authority> NativeMission<A, P> {
             initial_spec: Some(spec.clone()),
             policy,
             clock,
+            principal_provider: None,
         };
         let engine = Engine::create(spec, &mut host)?;
         Ok(Self { engine, host })
+    }
+    /// Install the privileged B1 adapter for the exact immutable selection.
+    /// There is no built-in network transport or permissive gate.
+    pub fn create_with_principal_provider(
+        root: &Path,
+        spec: MissionSpec,
+        anchor: A,
+        policy: P,
+        registration: principal::Registration,
+        gate: Box<dyn principal::ProviderGate>,
+    ) -> Result<Self> {
+        let adapter = principal::Adapter::new(&spec, registration, gate)?;
+        let mut mission = Self::create(root, spec, anchor, policy)?;
+        mission.host.principal_provider = Some(adapter);
+        Ok(mission)
     }
     pub fn restore(root: &Path, scope: &Scope, anchor: A, mut policy: P) -> Result<Self> {
         anchor::scope_keys(scope)?;
@@ -475,6 +639,7 @@ impl<A: Anchor, P: Authority> NativeMission<A, P> {
             initial_spec: None,
             policy,
             clock: ClockFence::default(),
+            principal_provider: None,
         };
         let engine = Engine::restore(scope, &mut host)?;
         Ok(Self { engine, host })
